@@ -1,0 +1,1836 @@
+import express, { Request, Response, NextFunction } from 'express'
+import { createServer, Server } from 'http'
+import { backendService } from './backend'
+import { statsService } from './stats'
+import { terminalService } from './terminal'
+
+// Resolve project ID with fallback to any active terminal's project
+function resolveProjectId(toolName: string | undefined): string | null {
+  if (toolName) {
+    const id = terminalService.getProjectIdByTool(toolName)
+    if (id) return id
+  }
+  return terminalService.getActiveProjectId()
+}
+
+// Extend Express Request to carry tool name
+declare module 'express-serve-static-core' {
+  interface Request {
+    toolName?: string
+  }
+}
+
+interface ProxyConfig {
+  port: number
+  host: string
+}
+
+class EmbeddedProxy {
+  private app: express.Application
+  private server: Server | null = null
+  private config: ProxyConfig
+
+  constructor() {
+    this.app = express()
+    this.config = {
+      port: 0, // Random port
+      host: '127.0.0.1'
+    }
+    this.setupMiddleware()
+    this.setupRoutes()
+  }
+
+  private setupMiddleware(): void {
+    this.app.use(express.json({ limit: '50mb' }))
+    // Log all incoming requests for debugging
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      console.log(`[Proxy] ${req.method} ${req.path}`)
+      if (req.method === 'POST' && req.body) {
+        console.log('[Proxy] Request body preview:', JSON.stringify(req.body).slice(0, 300))
+      }
+      next()
+    })
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      res.header('Access-Control-Allow-Origin', '*')
+      res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+      res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+      if (req.method === 'OPTIONS') {
+        res.sendStatus(200)
+      } else {
+        next()
+      }
+    })
+  }
+
+  private getBackend(toolName?: string) {
+    if (toolName) {
+      const toolBackend = backendService.getToolActive(toolName)
+      if (toolBackend) {
+        console.log(`[Proxy] Using tool-specific backend for ${toolName}: ${toolBackend.name}`)
+        return toolBackend
+      }
+    }
+    const globalBackend = backendService.getActive()
+    if (globalBackend) {
+      console.log(`[Proxy] Using global active backend: ${globalBackend.name}`)
+    }
+    return globalBackend
+  }
+
+  private setupRoutes(): void {
+    // ============================================================
+    // Tool-specific routes: /tool/{toolName}/v1/...
+    // ============================================================
+
+    // OpenAI compatible endpoint (tool-specific)
+    this.app.post('/tool/:toolName/v1/chat/completions', async (req: Request, res: Response) => {
+      await this.handleChatCompletions(req.params.toolName, req, res)
+    })
+
+    // Anthropic format endpoint (tool-specific)
+    this.app.post('/tool/:toolName/v1/messages', async (req: Request, res: Response) => {
+      await this.handleMessages(req.params.toolName, req, res)
+    })
+
+    // Model list endpoint (tool-specific)
+    this.app.get('/tool/:toolName/v1/models', async (req: Request, res: Response) => {
+      await this.handleModels(req.params.toolName, req, res)
+    })
+
+    // Responses API endpoint (tool-specific)
+    this.app.post('/tool/:toolName/v1/responses', async (req: Request, res: Response) => {
+      await this.handleResponses(req.params.toolName, req, res)
+    })
+
+    // Gemini API format endpoints (tool-specific)
+    this.app.get('/tool/:toolName/v1beta/models', async (req: Request, res: Response) => {
+      await this.handleGeminiModels(req.params.toolName, req, res)
+    })
+    this.app.post('/tool/:toolName/v1beta/models/:model(*)', async (req: Request, res: Response) => {
+      const modelParam = req.params.model
+      if (modelParam.endsWith(':generateContent')) {
+        await this.handleGeminiGenerateContent(req.params.toolName, req, res, false)
+      } else if (modelParam.endsWith(':streamGenerateContent')) {
+        await this.handleGeminiGenerateContent(req.params.toolName, req, res, true)
+      } else {
+        res.status(404).json({ error: `Unknown Gemini action: ${modelParam}` })
+      }
+    })
+
+    // ============================================================
+    // Legacy routes (backward compatibility, use global active backend)
+    // ============================================================
+
+    this.app.post('/v1/chat/completions', async (req: Request, res: Response) => {
+      await this.handleChatCompletions(undefined, req, res)
+    })
+
+    this.app.post('/v1/messages', async (req: Request, res: Response) => {
+      await this.handleMessages(undefined, req, res)
+    })
+
+    this.app.get('/v1/models', async (req: Request, res: Response) => {
+      await this.handleModels(undefined, req, res)
+    })
+
+    this.app.post('/v1/responses', async (req: Request, res: Response) => {
+      await this.handleResponses(undefined, req, res)
+    })
+
+    // Backend management endpoints
+    this.app.get('/api/backends', (req: Request, res: Response) => {
+      const backends = backendService.getAll()
+      res.json(backends.map((b) => ({ ...b, apiKey: '***' })))
+    })
+  }
+
+  // ============================================================
+  // Route handlers
+  // ============================================================
+
+  private async handleChatCompletions(toolName: string | undefined, req: Request, res: Response): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        return res.status(500).json({ error: 'No active backend configured' })
+      }
+
+      const requestData = { ...req.body }
+
+      // DeepSeek thinking mode requires reasoning_content to be passed back,
+      // which is lost during format conversion. Disable thinking for DeepSeek backends.
+      const isOpenAIBackend = backend.openaiBaseUrl.includes('deepseek') ||
+        backend.defaultModel?.includes('deepseek')
+      if (isOpenAIBackend) {
+        delete requestData.thinking
+        // Some backends reject unknown params, ensure clean request
+      }
+
+      console.log(`[Proxy] handleChatCompletions toolName=${toolName} backend=${backend.name} hasApiKey=${!!backend.apiKey} apiKeyLen=${(backend.apiKey || '').length} openaiBaseUrl=${backend.openaiBaseUrl}`)
+
+      // Forward request to backend
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      }
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+        console.log(`[Proxy] Forwarding with Authorization: Bearer ${backend.apiKey.slice(0, 8)}...`)
+      } else {
+        console.warn(`[Proxy] No API key for backend ${backend.name}, request will fail auth`)
+      }
+      const targetUrl = `${backend.openaiBaseUrl}/chat/completions`
+      console.log(`[Proxy] Forwarding to backend: ${targetUrl}`)
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(requestData)
+      })
+
+      console.log(`[Proxy] Backend response status: ${response.status}`)
+
+      // Handle streaming response
+      if (requestData.stream && response.body) {
+        res.setHeader('Content-Type', 'text/event-stream')
+        res.setHeader('Cache-Control', 'no-cache')
+        res.setHeader('Connection', 'keep-alive')
+
+        let outputTokens = 0
+        let promptTokens = 0
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split('\n')
+            buffer = lines.pop() || ''
+
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                res.write(line + '\n\n')
+                const jsonStr = line.slice(6).trim()
+                if (jsonStr === '[DONE]') continue
+                try {
+                  const chunk = JSON.parse(jsonStr)
+                  if (chunk.usage) {
+                    outputTokens = chunk.usage.completion_tokens || outputTokens
+                    promptTokens = chunk.usage.prompt_tokens || promptTokens
+                  }
+                } catch { /* ignore parse errors in stream chunks */ }
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock()
+        }
+
+        res.end()
+
+        // Record token usage
+        if (outputTokens > 0 || promptTokens > 0) {
+          const projectId = resolveProjectId(toolName)
+          if (projectId) {
+            statsService.recordTokenUsage(projectId, toolName || 'unknown', promptTokens, outputTokens)
+          }
+        }
+      } else {
+        // Non-streaming response
+        const data = await response.json()
+
+        // Record token usage
+        if (data.usage) {
+          const projectId = resolveProjectId(toolName)
+          if (projectId) {
+            statsService.recordTokenUsage(
+              projectId,
+              toolName || 'unknown',
+              data.usage.prompt_tokens || 0,
+              data.usage.completion_tokens || 0
+            )
+          }
+        }
+
+        res.json(data)
+      }
+    } catch (error) {
+      console.error('Proxy error:', error)
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
+    }
+  }
+
+  private async handleMessages(toolName: string | undefined, req: Request, res: Response): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        return res.status(500).json({ error: 'No active backend configured' })
+      }
+
+      const openaiRequest = this.convertAnthropicToOpenAI(req.body, backend.defaultModel)
+
+      if (req.body.stream) {
+        await this.handleStreamResponse(toolName, res, backend, openaiRequest)
+      } else {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json'
+        }
+        if (backend.apiKey) {
+          headers['Authorization'] = `Bearer ${backend.apiKey}`
+        }
+        const response = await fetch(`${backend.openaiBaseUrl}/chat/completions`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(openaiRequest)
+        })
+
+        const data = await response.json()
+
+        // Record token usage
+        if (data.usage) {
+          const projectId = resolveProjectId(toolName)
+          if (projectId) {
+            statsService.recordTokenUsage(
+              projectId,
+              toolName || 'unknown',
+              data.usage.prompt_tokens || 0,
+              data.usage.completion_tokens || 0
+            )
+          }
+        }
+
+        const anthropicResponse = this.convertOpenAIToAnthropic(data)
+        res.json(anthropicResponse)
+      }
+    } catch (error) {
+      console.error('Proxy error:', error)
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
+    }
+  }
+
+  private async handleModels(toolName: string | undefined, req: Request, res: Response): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        return res.status(500).json({ error: 'No active backend configured' })
+      }
+
+      const headers: Record<string, string> = {}
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+      }
+      const response = await fetch(`${backend.openaiBaseUrl}/models`, {
+        headers
+      })
+
+      const data = await response.json()
+      res.json(data)
+    } catch (error) {
+      console.error('Proxy error:', error)
+      res.status(500).json({ error: (error as Error).message })
+    }
+  }
+
+  private async handleResponses(toolName: string | undefined, req: Request, res: Response): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        console.error('[Proxy /v1/responses] No active backend')
+        return res.status(500).json({ error: 'No active backend configured' })
+      }
+
+      const responsesRequest = req.body
+      if (!responsesRequest || typeof responsesRequest !== 'object') {
+        console.error('[Proxy /v1/responses] Missing or invalid request body')
+        return res.status(400).json({ error: 'Missing or invalid request body' })
+      }
+
+      console.log(`[Proxy /v1/responses]${toolName ? ` [${toolName}]` : ''} Request body:`, JSON.stringify(responsesRequest).slice(0, 500))
+
+      const chatRequest = this.convertResponsesToChatCompletions(responsesRequest, backend.defaultModel)
+      console.log(`[Proxy /v1/responses]${toolName ? ` [${toolName}]` : ''} Converted to chat completions:`, JSON.stringify(chatRequest).slice(0, 500))
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      }
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+      }
+
+      const targetUrl = `${backend.openaiBaseUrl}/chat/completions`
+      console.log(`[Proxy /v1/responses]${toolName ? ` [${toolName}]` : ''} Forwarding to:`, targetUrl)
+
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(chatRequest)
+      })
+
+      if (!response.ok) {
+        const errorText = await response.text()
+        console.error(`[Proxy /v1/responses]${toolName ? ` [${toolName}]` : ''} Backend HTTP ${response.status}:`, errorText.slice(0, 500))
+        return res.status(response.status).json({ error: errorText })
+      }
+
+      if (chatRequest.stream && response.body) {
+        // Streaming: convert Chat Completions SSE to Responses API SSE
+        await this.handleResponsesStream(toolName, res, response.body, responsesRequest, backend)
+      } else {
+        const chatData = await response.json()
+
+        // Record token usage
+        if (chatData.usage) {
+          const projectId = resolveProjectId(toolName)
+          if (projectId) {
+            statsService.recordTokenUsage(
+              projectId,
+              toolName || 'unknown',
+              chatData.usage.prompt_tokens || 0,
+              chatData.usage.completion_tokens || 0
+            )
+          }
+        }
+
+        const responsesData = this.convertChatCompletionsToResponses(chatData, responsesRequest)
+        console.log(`[Proxy /v1/responses]${toolName ? ` [${toolName}]` : ''} Response OK, id:`, responsesData.id)
+        res.json(responsesData)
+      }
+    } catch (error) {
+      console.error('Proxy responses error:', error)
+      res.status(500).json({ error: (error as Error).message })
+    }
+  }
+
+  // ============================================================
+  // Responses API streaming
+  // ============================================================
+
+  private async handleResponsesStream(
+    toolName: string | undefined,
+    res: Response,
+    body: any,
+    originalRequest: any,
+    backend: any
+  ): Promise<void> {
+    const responseId = `resp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    const model = backend.defaultModel || originalRequest.model || ''
+
+    // SSE headers
+    res.setHeader('Content-Type', 'text/event-stream')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('Connection', 'keep-alive')
+
+    const sendEvent = (type: string, data: any) => {
+      res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`)
+    }
+
+    // 1. response.created
+    sendEvent('response.created', {
+      type: 'response.created',
+      response: {
+        id: responseId,
+        object: 'response',
+        created_at: Math.floor(Date.now() / 1000),
+        model,
+        output: [],
+        status: 'in_progress'
+      }
+    })
+
+    // 2. response.in_progress
+    sendEvent('response.in_progress', {
+      type: 'response.in_progress',
+      response: {
+        id: responseId,
+        object: 'response',
+        created_at: Math.floor(Date.now() / 1000),
+        model,
+        output: [],
+        status: 'in_progress'
+      }
+    })
+
+    // 3. output_item.added (message)
+    let outputIndex = 0
+    sendEvent('response.output_item.added', {
+      type: 'response.output_item.added',
+      output_index: outputIndex,
+      item: {
+        id: `msg_${Date.now()}`,
+        type: 'message',
+        role: 'assistant',
+        content: []
+      }
+    })
+
+    // 4. content_part.added (text)
+    sendEvent('response.content_part.added', {
+      type: 'response.content_part.added',
+      output_index: outputIndex,
+      content_index: 0,
+      part: { type: 'output_text', text: '' }
+    })
+
+    // Read SSE chunks from backend, convert to Responses API deltas
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let fullContent = ''
+    let totalOutputTokens = 0
+    let totalPromptTokens = 0
+    let finishReason = 'stop'
+    let textBlockClosed = false
+
+    // Track streaming tool calls for Responses API format
+    const streamingToolCalls: Record<number, { id: string; name: string; arguments: string; outputIndex: number }> = {}
+    let toolCallCounter = 0
+
+    const closeTextBlock = () => {
+      if (!textBlockClosed) {
+        sendEvent('response.content_part.done', {
+          type: 'response.content_part.done',
+          output_index: outputIndex,
+          content_index: 0,
+          part: { type: 'output_text', text: fullContent }
+        })
+        sendEvent('response.output_item.done', {
+          type: 'response.output_item.done',
+          output_index: outputIndex,
+          item: {
+            id: `msg_${Date.now()}`,
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: fullContent }],
+            status: 'completed'
+          }
+        })
+        textBlockClosed = true
+      }
+    }
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed === 'data: [DONE]') continue
+
+        if (trimmed.startsWith('data: ')) {
+          try {
+            const data = JSON.parse(trimmed.slice(6))
+            const delta = data.choices?.[0]?.delta
+
+            // Text content
+            if (delta?.content) {
+              fullContent += delta.content
+              sendEvent('response.output_text.delta', {
+                type: 'response.output_text.delta',
+                output_index: outputIndex,
+                content_index: 0,
+                delta: { type: 'output_text_delta', text: delta.content }
+              })
+            }
+
+            // Tool calls
+            if (delta?.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const idx = tc.index ?? toolCallCounter
+
+                if (tc.id && tc.function?.name) {
+                  // New tool call — close text block first, then emit function_call item
+                  closeTextBlock()
+                  outputIndex++
+                  toolCallCounter = idx + 1
+                  streamingToolCalls[idx] = { id: tc.id, name: tc.function.name, arguments: '', outputIndex }
+
+                  // output_item.added (function_call)
+                  sendEvent('response.output_item.added', {
+                    type: 'response.output_item.added',
+                    output_index: outputIndex,
+                    item: {
+                      id: `fc_${Date.now()}_${idx}`,
+                      type: 'function_call',
+                      call_id: tc.id,
+                      name: tc.function.name,
+                      arguments: ''
+                    }
+                  })
+                }
+
+                if (tc.function?.arguments && streamingToolCalls[idx]) {
+                  streamingToolCalls[idx].arguments += tc.function.arguments
+                  sendEvent('response.function_call_arguments.delta', {
+                    type: 'response.function_call_arguments.delta',
+                    output_index: streamingToolCalls[idx].outputIndex,
+                    delta: { type: 'function_call_arguments_delta', arguments: tc.function.arguments }
+                  })
+                }
+              }
+            }
+
+            if (data.choices?.[0]?.finish_reason) {
+              finishReason = data.choices[0].finish_reason
+            }
+            if (data.usage?.output_tokens) {
+              totalOutputTokens = data.usage.output_tokens
+            }
+            if (data.usage?.prompt_tokens) {
+              totalPromptTokens = data.usage.prompt_tokens
+            }
+          } catch {
+            // Ignore malformed chunks
+          }
+        }
+      }
+    }
+
+    // Close text block if no tool calls came
+    closeTextBlock()
+
+    // Close each function_call output item
+    for (const idx of Object.keys(streamingToolCalls).map(Number)) {
+      const tc = streamingToolCalls[idx]
+      sendEvent('response.function_call_arguments.done', {
+        type: 'response.function_call_arguments.done',
+        output_index: tc.outputIndex,
+        arguments: tc.arguments
+      })
+      sendEvent('response.output_item.done', {
+        type: 'response.output_item.done',
+        output_index: tc.outputIndex,
+        item: {
+          id: `fc_${Date.now()}_${idx}`,
+          type: 'function_call',
+          call_id: tc.id,
+          name: tc.name,
+          arguments: tc.arguments,
+          status: 'completed'
+        }
+      })
+    }
+
+    // response.completed
+    const outputItems: any[] = [
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: fullContent }]
+      }
+    ]
+    for (const idx of Object.keys(streamingToolCalls).map(Number)) {
+      const tc = streamingToolCalls[idx]
+      outputItems.push({
+        type: 'function_call',
+        id: `fc_${Date.now()}_${idx}`,
+        call_id: tc.id,
+        name: tc.name,
+        arguments: tc.arguments
+      })
+    }
+
+    sendEvent('response.completed', {
+      type: 'response.completed',
+      response: {
+        id: responseId,
+        object: 'response',
+        created_at: Math.floor(Date.now() / 1000),
+        model,
+        output: outputItems,
+        usage: {
+          input_tokens: totalPromptTokens,
+          output_tokens: totalOutputTokens,
+          total_tokens: totalPromptTokens + totalOutputTokens
+        },
+        status: 'completed'
+      }
+    })
+
+    res.end()
+
+    // Record token usage
+    if (totalOutputTokens > 0 || totalPromptTokens > 0) {
+      const projectId = resolveProjectId(toolName)
+      if (projectId) {
+        statsService.recordTokenUsage(projectId, toolName || 'unknown', totalPromptTokens, totalOutputTokens)
+      }
+    }
+  }
+
+  // ============================================================
+  // Conversion helpers
+  // ============================================================
+
+  private convertResponsesToChatCompletions(responsesRequest: any, defaultModel: string): any {
+    const result: any = {
+      model: defaultModel || responsesRequest.model,
+      messages: []
+    }
+
+    // Convert Responses API tools to OpenAI function calling format
+    if (responsesRequest.tools && responsesRequest.tools.length > 0) {
+      result.tools = responsesRequest.tools
+        .filter((t: any) => t.type === 'function' && t.name)
+        .map((t: any) => ({
+          type: 'function',
+          function: {
+            name: t.name,
+            description: t.description || '',
+            parameters: t.parameters || { type: 'object', properties: {} }
+          }
+        }))
+    }
+
+    // Convert 'input' field to 'messages'
+    const input = responsesRequest.input
+    if (Array.isArray(input)) {
+      for (const msg of input) {
+        if (typeof msg === 'string') {
+          result.messages.push({ role: 'user', content: msg })
+          continue
+        }
+        if (typeof msg !== 'object' || !msg.type) continue
+
+        if (msg.type === 'message') {
+          // Regular message — may contain text and/or function_call parts
+          const role = msg.role === 'developer' ? 'system' : (msg.role || 'user')
+          const textParts: string[] = []
+          const toolCalls: any[] = []
+
+          if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+              if (part.type === 'input_text' || part.type === 'output_text') {
+                textParts.push(part.text || '')
+              } else if (part.type === 'text') {
+                textParts.push(part.text || '')
+              } else if (part.type === 'function_call') {
+                toolCalls.push({
+                  id: part.call_id || `call_${Date.now()}`,
+                  type: 'function',
+                  function: {
+                    name: part.name,
+                    arguments: typeof part.arguments === 'string' ? part.arguments : JSON.stringify(part.arguments || {})
+                  }
+                })
+              }
+            }
+          } else if (typeof msg.content === 'string') {
+            textParts.push(msg.content)
+          }
+
+          if (toolCalls.length > 0) {
+            // Assistant message with tool calls
+            const assistantMsg: any = { role: 'assistant', tool_calls: toolCalls }
+            if (textParts.length > 0) {
+              assistantMsg.content = textParts.join('')
+            }
+            result.messages.push(assistantMsg)
+          } else if (textParts.length > 0) {
+            result.messages.push({ role, content: textParts.join('') })
+          }
+        } else if (msg.type === 'function_call_output') {
+          // Tool result message
+          let output = msg.output || ''
+          if (typeof output === 'object') {
+            try { output = JSON.stringify(output) } catch {}
+          }
+          result.messages.push({
+            role: 'tool',
+            tool_call_id: msg.call_id,
+            content: String(output)
+          })
+        }
+      }
+    } else if (typeof input === 'string') {
+      result.messages.push({ role: 'user', content: input })
+    }
+
+    // Map common fields
+    if (responsesRequest.temperature !== undefined) {
+      result.temperature = responsesRequest.temperature
+    }
+    if (responsesRequest.max_output_tokens !== undefined) {
+      result.max_tokens = responsesRequest.max_output_tokens
+    }
+    if (responsesRequest.top_p !== undefined) {
+      result.top_p = responsesRequest.top_p
+    }
+    if (responsesRequest.stream !== undefined) {
+      result.stream = responsesRequest.stream
+    }
+
+    // Add instructions as system message
+    if (responsesRequest.instructions) {
+      const instructionText = typeof responsesRequest.instructions === 'string'
+        ? responsesRequest.instructions
+        : this.extractTextContent(responsesRequest.instructions)
+      result.messages.unshift({ role: 'system', content: instructionText })
+    }
+
+    return result
+  }
+
+  private async collectStreamResponse(body: any): Promise<any> {
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let lastData: any = null
+    let fullContent = ''
+    let usage: any = null
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed === 'data: [DONE]') continue
+
+        if (trimmed.startsWith('data: ')) {
+          try {
+            const data = JSON.parse(trimmed.slice(6))
+            lastData = data
+            const delta = data.choices?.[0]?.delta
+            if (delta?.content) {
+              fullContent += delta.content
+            }
+            if (data.usage) {
+              usage = data.usage
+            }
+          } catch {
+            // Ignore malformed chunks
+          }
+        }
+      }
+    }
+
+    // Construct a complete chat completion response from accumulated stream
+    return {
+      id: lastData?.id || `chatcmpl-${Date.now()}`,
+      object: 'chat.completion',
+      created: lastData?.created || Math.floor(Date.now() / 1000),
+      model: lastData?.model || '',
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: fullContent
+          },
+          finish_reason: lastData?.choices?.[0]?.finish_reason || 'stop'
+        }
+      ],
+      usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    }
+  }
+
+  private extractTextContent(content: any): string {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return String(content || '')
+    return content
+      .map((block: any) => {
+        if (typeof block === 'string') return block
+        if (block.type === 'text' || block.type === 'input_text') return block.text || ''
+        return ''
+      })
+      .filter(Boolean)
+      .join('')
+  }
+
+  private convertChatCompletionsToResponses(chatData: any, originalRequest: any): any {
+    const choice = chatData.choices?.[0]
+    const outputContent: any[] = []
+
+    // Text content
+    if (choice?.message?.content) {
+      outputContent.push({
+        type: 'output_text',
+        text: choice.message.content
+      })
+    }
+
+    // Tool calls → function_call output items
+    if (choice?.message?.tool_calls) {
+      for (const tc of choice.message.tool_calls) {
+        outputContent.push({
+          type: 'function_call',
+          id: `fc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          call_id: tc.id,
+          name: tc.function.name,
+          arguments: tc.function.arguments
+        })
+      }
+    }
+
+    // Map finish reason to status
+    const finishReason = choice?.finish_reason
+    let status = 'completed'
+    if (finishReason === 'tool_calls' || finishReason === 'function_call') {
+      status = 'completed' // still completed, but with function_call output
+    } else if (finishReason === 'length') {
+      status = 'incomplete'
+    }
+
+    return {
+      id: `resp_${chatData.id || Date.now()}`,
+      object: 'response',
+      created: chatData.created || Math.floor(Date.now() / 1000),
+      model: chatData.model || originalRequest.model,
+      output: outputContent.length > 0 ? outputContent : [
+        { type: 'output_text', text: '' }
+      ],
+      usage: {
+        input_tokens: chatData.usage?.prompt_tokens || 0,
+        output_tokens: chatData.usage?.completion_tokens || 0,
+        total_tokens: chatData.usage?.total_tokens || 0
+      },
+      status
+    }
+  }
+
+  private convertAnthropicToOpenAI(anthropicRequest: any, defaultModel: string): any {
+    const messages: any[] = []
+
+    // Handle system prompt (Anthropic has top-level 'system', OpenAI uses messages)
+    if (anthropicRequest.system) {
+      if (typeof anthropicRequest.system === 'string') {
+        messages.push({ role: 'system', content: anthropicRequest.system })
+      } else if (Array.isArray(anthropicRequest.system)) {
+        const systemText = anthropicRequest.system
+          .filter((s: any) => s.type === 'text')
+          .map((s: any) => s.text)
+          .join('\n')
+        if (systemText) {
+          messages.push({ role: 'system', content: systemText })
+        }
+      }
+    }
+
+    // Convert Anthropic messages to OpenAI format (including tool_use/tool_result)
+    for (const msg of anthropicRequest.messages) {
+      if (typeof msg.content === 'string') {
+        messages.push({ role: msg.role, content: msg.content })
+      } else if (Array.isArray(msg.content)) {
+        const hasToolUse = msg.content.some((c: any) => c.type === 'tool_use')
+        const hasToolResult = msg.content.some((c: any) => c.type === 'tool_result')
+
+        if (msg.role === 'assistant' && hasToolUse) {
+          // Assistant message with tool calls
+          const textParts = msg.content
+            .filter((c: any) => c.type === 'text')
+            .map((c: any) => c.text)
+          const toolCalls = msg.content
+            .filter((c: any) => c.type === 'tool_use')
+            .map((c: any, i: number) => ({
+              id: c.id,
+              type: 'function',
+              function: {
+                name: c.name,
+                arguments: typeof c.input === 'string' ? c.input : JSON.stringify(c.input)
+              }
+          }))
+          const assistantMsg: any = { role: 'assistant', tool_calls: toolCalls }
+          if (textParts.length > 0) {
+            assistantMsg.content = textParts.join('')
+          }
+          messages.push(assistantMsg)
+        } else if (msg.role === 'user' && hasToolResult) {
+          // User message with tool results — emit one tool message per result
+          for (const block of msg.content) {
+            if (block.type === 'tool_result') {
+              let resultContent = ''
+              if (typeof block.content === 'string') {
+                resultContent = block.content
+              } else if (Array.isArray(block.content)) {
+                resultContent = block.content
+                  .filter((c: any) => c.type === 'text')
+                  .map((c: any) => c.text)
+                  .join('')
+              }
+              messages.push({
+                role: 'tool',
+                tool_call_id: block.tool_use_id,
+                content: resultContent
+              })
+            }
+          }
+        } else {
+          // Regular text message (filter out thinking blocks)
+          const textContent = msg.content
+            .filter((c: any) => c.type === 'text')
+            .map((c: any) => c.text)
+            .join('')
+          if (textContent) {
+            messages.push({ role: msg.role, content: textContent })
+          }
+        }
+      }
+    }
+
+    const result: any = {
+      model: defaultModel || anthropicRequest.model,
+      messages,
+      max_tokens: anthropicRequest.max_tokens,
+      temperature: anthropicRequest.temperature,
+      stream: anthropicRequest.stream
+    }
+
+    // Convert Anthropic tools to OpenAI function calling format
+    if (anthropicRequest.tools && anthropicRequest.tools.length > 0) {
+      result.tools = anthropicRequest.tools.map((tool: any) => ({
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description || '',
+          parameters: tool.input_schema || { type: 'object', properties: {} }
+        }
+      }))
+    }
+
+    if (anthropicRequest.top_p !== undefined) {
+      result.top_p = anthropicRequest.top_p
+    }
+    if (anthropicRequest.stop_sequences) {
+      result.stop = anthropicRequest.stop_sequences
+    }
+    if (anthropicRequest.stream) {
+      result.stream_options = { include_usage: true }
+    }
+
+    return result
+  }
+
+  private convertOpenAIToAnthropic(openaiResponse: any): any {
+    if (openaiResponse.choices && openaiResponse.choices.length > 0) {
+      const choice = openaiResponse.choices[0]
+      const content: any[] = []
+
+      // Text content
+      if (choice.message.content) {
+        content.push({ type: 'text', text: choice.message.content })
+      }
+
+      // Tool calls
+      if (choice.message.tool_calls) {
+        for (const tc of choice.message.tool_calls) {
+          let input = {}
+          try { input = JSON.parse(tc.function.arguments) } catch {}
+          content.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.function.name,
+            input
+          })
+        }
+      }
+
+      // Map finish reason
+      let stopReason = 'end_turn'
+      if (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call') {
+        stopReason = 'tool_use'
+      } else if (choice.finish_reason === 'length') {
+        stopReason = 'max_tokens'
+      }
+
+      return {
+        id: openaiResponse.id,
+        type: 'message',
+        role: 'assistant',
+        content,
+        model: openaiResponse.model,
+        stop_reason: stopReason,
+        usage: openaiResponse.usage
+      }
+    }
+
+    return openaiResponse
+  }
+
+  private async handleStreamResponse(
+    toolName: string | undefined,
+    res: Response,
+    backend: any,
+    openaiRequest: any
+  ): Promise<void> {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      }
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+      }
+      const response = await fetch(`${backend.openaiBaseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(openaiRequest)
+      })
+
+      if (!response.ok) {
+        const errorData = await response.text()
+        if (!res.headersSent) {
+          res.status(response.status).json({ error: errorData })
+        }
+        return
+      }
+
+      if (!response.body) {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Empty response body from backend' })
+        }
+        return
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream')
+      res.setHeader('Cache-Control', 'no-cache')
+      res.setHeader('Connection', 'keep-alive')
+
+      const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+      const model = openaiRequest.model
+
+      const sendEvent = (type: string, data: any) => {
+        res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`)
+      }
+
+      // 1. message_start
+      sendEvent('message_start', {
+        type: 'message_start',
+        message: {
+          id: messageId,
+          type: 'message',
+          role: 'assistant',
+          content: [],
+          model,
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 0, output_tokens: 0 }
+        }
+      })
+
+      // 2. Start text content block (always first)
+      let contentIndex = 0
+      let textBlockStarted = false
+      sendEvent('content_block_start', {
+        type: 'content_block_start',
+        index: contentIndex,
+        content_block: { type: 'text', text: '' }
+      })
+      textBlockStarted = true
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let outputTokens = 0
+      let promptTokens = 0
+      let stopReason: string | null = null
+
+      // Track streaming tool calls: index -> { id, name, arguments }
+      const streamingToolCalls: Record<number, { id: string; name: string; arguments: string }> = {}
+      let activeToolCallIndex = -1
+
+      const closeTextBlock = () => {
+        if (textBlockStarted) {
+          sendEvent('content_block_stop', { type: 'content_block_stop', index: 0 })
+          textBlockStarted = false
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed || trimmed === 'data: [DONE]') continue
+
+          if (trimmed.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(trimmed.slice(6))
+              const delta = data.choices?.[0]?.delta
+
+              // Text content
+              if (delta?.content) {
+                outputTokens++
+                sendEvent('content_block_delta', {
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'text_delta', text: delta.content }
+                })
+              }
+
+              // Tool calls
+              if (delta?.tool_calls) {
+                for (const tc of delta.tool_calls) {
+                  const idx = tc.index ?? 0
+
+                  if (tc.id && tc.function?.name) {
+                    // New tool call starting
+                    closeTextBlock()
+                    contentIndex++
+                    streamingToolCalls[idx] = { id: tc.id, name: tc.function.name, arguments: '' }
+                    activeToolCallIndex = idx
+                    sendEvent('content_block_start', {
+                      type: 'content_block_start',
+                      index: contentIndex,
+                      content_block: { type: 'tool_use', id: tc.id, name: tc.function.name }
+                    })
+                  }
+
+                  if (tc.function?.arguments && streamingToolCalls[idx]) {
+                    streamingToolCalls[idx].arguments += tc.function.arguments
+                    sendEvent('content_block_delta', {
+                      type: 'content_block_delta',
+                      index: contentIndex,
+                      delta: { type: 'input_json_delta', partial_json: tc.function.arguments }
+                    })
+                  }
+                }
+              }
+
+              const finishReason = data.choices?.[0]?.finish_reason
+              if (finishReason) {
+                if (finishReason === 'tool_calls' || finishReason === 'function_call') {
+                  stopReason = 'tool_use'
+                } else if (finishReason === 'stop') {
+                  stopReason = 'end_turn'
+                } else if (finishReason === 'length') {
+                  stopReason = 'max_tokens'
+                } else {
+                  stopReason = finishReason
+                }
+              }
+
+              if (data.usage?.output_tokens) {
+                outputTokens = data.usage.output_tokens
+              }
+              if (data.usage?.prompt_tokens) {
+                promptTokens = data.usage.prompt_tokens
+              }
+            } catch {
+              // Ignore malformed JSON chunks
+            }
+          }
+        }
+      }
+
+      // Close any open tool call blocks
+      for (const idx of Object.keys(streamingToolCalls).map(Number)) {
+        sendEvent('content_block_stop', {
+          type: 'content_block_stop',
+          index: textBlockStarted ? idx + 1 : idx
+        })
+      }
+
+      // Close text block if still open (no tool calls came)
+      closeTextBlock()
+
+      // message_delta
+      sendEvent('message_delta', {
+        type: 'message_delta',
+        delta: {
+          stop_reason: stopReason || 'end_turn',
+          stop_sequence: null
+        },
+        usage: { output_tokens: outputTokens }
+      })
+
+      // message_stop
+      sendEvent('message_stop', { type: 'message_stop' })
+
+      res.end()
+
+      // Record token usage from stream
+      if (outputTokens > 0 || promptTokens > 0) {
+        const projectId = resolveProjectId(toolName)
+        if (projectId) {
+          statsService.recordTokenUsage(projectId, toolName || 'unknown', promptTokens, outputTokens)
+        }
+      }
+    } catch (error) {
+      console.error('Stream error:', error)
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
+    }
+  }
+
+  // ============================================================
+  // Gemini API handlers
+  // ============================================================
+
+  private async handleGeminiModels(toolName: string, _req: Request, res: Response): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        res.status(500).json({ error: 'No active backend configured' })
+        return
+      }
+      res.json({
+        models: [
+          {
+            name: `models/${backend.defaultModel}`,
+            displayName: backend.defaultModel,
+            supportedGenerationMethods: ['generateContent', 'streamGenerateContent']
+          }
+        ]
+      })
+    } catch (error) {
+      console.error('Gemini models error:', error)
+      res.status(500).json({ error: (error as Error).message })
+    }
+  }
+
+  private async handleGeminiGenerateContent(
+    toolName: string,
+    req: Request,
+    res: Response,
+    stream: boolean
+  ): Promise<void> {
+    try {
+      const backend = this.getBackend(toolName)
+      if (!backend) {
+        console.error('[Gemini] No active backend for', toolName)
+        res.status(500).json({ error: { code: 500, message: 'No active backend configured', status: 'INTERNAL' } })
+        return
+      }
+
+      const openaiRequest = this.convertGeminiToOpenAI(req.body, backend.defaultModel)
+      openaiRequest.stream = stream
+
+      // Disable thinking for DeepSeek backends (requires reasoning_content passthrough)
+      if (backend.openaiBaseUrl.includes('deepseek') || backend.defaultModel?.includes('deepseek')) {
+        delete openaiRequest.thinking
+      }
+
+      console.log(`[Gemini] Converted request -> model: ${openaiRequest.model}, messages: ${openaiRequest.messages.length}, stream: ${stream}`)
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      }
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+      }
+
+      const targetUrl = `${backend.openaiBaseUrl}/chat/completions`
+      console.log(`[Gemini] Forwarding to: ${targetUrl}`)
+
+      if (stream) {
+        await this.handleGeminiStreamResponse(toolName, req, res, backend, openaiRequest)
+      } else {
+        const response = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(openaiRequest)
+        })
+
+        const data = await response.json()
+
+        if (data.usage) {
+          const projectId = resolveProjectId(toolName)
+          if (projectId) {
+            statsService.recordTokenUsage(
+              projectId,
+              toolName || 'unknown',
+              data.usage.prompt_tokens || 0,
+              data.usage.completion_tokens || 0
+            )
+          }
+        }
+
+        const geminiResponse = this.convertOpenAIToGemini(data)
+        res.json(geminiResponse)
+      }
+    } catch (error) {
+      console.error('[Gemini] Proxy error:', error)
+      if (!res.headersSent) {
+        res.status(500).json({ error: { code: 500, message: (error as Error).message, status: 'INTERNAL' } })
+      }
+    }
+  }
+
+  private cleanToolCallTags(text: string): string {
+    // Remove <tool_calls>...</tool_calls> blocks and other XML-like tags from model output
+    return text
+      .replace(/<tool_calls>[\s\S]*?<\/tool_calls>/g, '')
+      .replace(/<\/?tool_calls>/g, '')
+      .replace(/<\|tool_call_begin\|>[\s\S]*?<\|tool_call_end\|>/g, '')
+      .replace(/<\/?thinking>/g, '')
+      .trim()
+  }
+
+  private convertGeminiToOpenAI(geminiRequest: any, defaultModel: string): any {
+    const messages: any[] = []
+
+    // systemInstruction -> system message
+    if (geminiRequest.systemInstruction) {
+      const parts = geminiRequest.systemInstruction.parts || []
+      const systemText = parts
+        .filter((p: any) => p.text)
+        .map((p: any) => p.text)
+        .join('\n')
+      if (systemText) {
+        messages.push({ role: 'system', content: systemText })
+      }
+    }
+
+    // Convert Gemini tools to OpenAI function calling format
+    let openaiTools: any[] | undefined
+    if (geminiRequest.tools && geminiRequest.tools.length > 0) {
+      openaiTools = []
+      for (const tool of geminiRequest.tools) {
+        if (tool.functionDeclarations) {
+          for (const func of tool.functionDeclarations) {
+            openaiTools.push({
+              type: 'function',
+              function: {
+                name: func.name,
+                description: func.description || '',
+                parameters: func.parameters || { type: 'object', properties: {} }
+              }
+            })
+          }
+        }
+      }
+    }
+
+    // contents -> messages (including functionCall/functionResponse)
+    // Gemini doesn't have call_ids — we generate them per functionCall
+    // and match functionResponse by position within each content block
+    const pendingToolResults: any[] = []
+
+    const flushPendingToolResults = () => {
+      for (const tr of pendingToolResults) {
+        messages.push(tr)
+      }
+      pendingToolResults.length = 0
+    }
+
+    const contents = geminiRequest.contents || []
+    for (const content of contents) {
+      const role = content.role === 'model' ? 'assistant' : content.role
+      const parts = content.parts || []
+
+      const textParts: string[] = []
+      const toolCalls: any[] = []
+      const toolResults: any[] = []
+
+      // Separate parts by type
+      for (const part of parts) {
+        if (part.text) {
+          textParts.push(part.text)
+        } else if (part.functionCall) {
+          const callId = `call_${part.functionCall.name}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          toolCalls.push({
+            id: callId,
+            type: 'function',
+            function: {
+              name: part.functionCall.name,
+              arguments: JSON.stringify(part.functionCall.args || {})
+            }
+          })
+          // Store callId on the part for matching with functionResponse
+          ;(part as any)._callId = callId
+        }
+      }
+
+      // Build callId list by position for matching functionResponse
+      const callIdsByPosition = toolCalls.map(tc => tc.id)
+      let responseIndex = 0
+
+      for (const part of parts) {
+        if (part.functionResponse) {
+          let responseContent = ''
+          if (part.functionResponse.response) {
+            responseContent = typeof part.functionResponse.response === 'string'
+              ? part.functionResponse.response
+              : JSON.stringify(part.functionResponse.response)
+          }
+          // Match by position: first functionResponse -> first callId, etc.
+          const callId = callIdsByPosition[responseIndex] || `call_${part.functionResponse.name}_0`
+          responseIndex++
+          toolResults.push({
+            role: 'tool',
+            tool_call_id: callId,
+            content: responseContent
+          })
+        }
+      }
+
+      if (toolCalls.length > 0) {
+        // Flush any pending tool results before this assistant message
+        flushPendingToolResults()
+        // Assistant message with tool_calls
+        let textContent = textParts.join('')
+        textContent = this.cleanToolCallTags(textContent)
+        const assistantMsg: any = { role: 'assistant', tool_calls: toolCalls, content: textContent || '' }
+        messages.push(assistantMsg)
+        // Tool results follow immediately
+        for (const tr of toolResults) {
+          messages.push(tr)
+        }
+      } else if (role === 'assistant' && textParts.length > 0) {
+        flushPendingToolResults()
+        let textContent = textParts.join('')
+        textContent = this.cleanToolCallTags(textContent)
+        if (textContent) {
+          messages.push({ role: 'assistant', content: textContent })
+        }
+      } else if (textParts.length > 0 || toolResults.length > 0) {
+        // User message — emit pending tool results first, then this content
+        flushPendingToolResults()
+        if (textParts.length > 0) {
+          messages.push({ role, content: textParts.join('') })
+        }
+        for (const tr of toolResults) {
+          messages.push(tr)
+        }
+      }
+    }
+    flushPendingToolResults()
+
+    // Validate: every tool message must have a preceding assistant with matching tool_call_id
+    const validToolCallIds = new Set<string>()
+    const validatedMessages: any[] = []
+    for (const msg of messages) {
+      if (msg.role === 'assistant' && msg.tool_calls) {
+        for (const tc of msg.tool_calls) {
+          validToolCallIds.add(tc.id)
+        }
+        validatedMessages.push(msg)
+      } else if (msg.role === 'tool') {
+        if (validToolCallIds.has(msg.tool_call_id)) {
+          validatedMessages.push(msg)
+          validToolCallIds.delete(msg.tool_call_id) // one result per call
+        }
+        // Skip orphan tool messages
+      } else {
+        validatedMessages.push(msg)
+      }
+    }
+
+    const result: any = {
+      model: defaultModel,
+      messages: validatedMessages
+    }
+
+    if (openaiTools && openaiTools.length > 0) {
+      result.tools = openaiTools
+    }
+
+    // Debug: log message sequence for troubleshooting
+    const msgSummary = validatedMessages.map((m: any, i: number) => {
+      if (m.role === 'tool') return `[${i}]tool(id=${m.tool_call_id?.slice(0, 20)}...)`
+      if (m.tool_calls) return `[${i}]assistant(tool_calls=${m.tool_calls.length})`
+      return `[${i}]${m.role}(${(m.content || '').slice(0, 30)}...)`
+    })
+    console.log(`[Gemini→OpenAI] ${validatedMessages.length} messages (filtered from ${messages.length}): ${msgSummary.slice(0, 30).join(' | ')}${validatedMessages.length > 30 ? '...' : ''}`)
+
+    const genConfig = geminiRequest.generationConfig || {}
+    if (genConfig.temperature !== undefined) result.temperature = genConfig.temperature
+    if (genConfig.maxOutputTokens !== undefined) result.max_tokens = genConfig.maxOutputTokens
+    if (genConfig.topP !== undefined) result.top_p = genConfig.topP
+    if (genConfig.stopSequences !== undefined) result.stop = genConfig.stopSequences
+
+    return result
+  }
+
+  private convertOpenAIToGemini(openaiResponse: any): any {
+    const choice = openaiResponse.choices?.[0]
+    const parts: any[] = []
+
+    // Text content
+    const textContent = this.cleanToolCallTags(choice?.message?.content || '')
+    if (textContent) {
+      parts.push({ text: textContent })
+    }
+
+    // Tool calls → functionCall parts
+    if (choice?.message?.tool_calls) {
+      for (const tc of choice.message.tool_calls) {
+        let args = {}
+        try { args = JSON.parse(tc.function.arguments) } catch {}
+        parts.push({
+          functionCall: {
+            name: tc.function.name,
+            args
+          }
+        })
+      }
+    }
+
+    const finishReason = choice?.finish_reason === 'stop' ? 'STOP'
+      : choice?.finish_reason === 'length' ? 'MAX_TOKENS'
+      : choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call' ? 'STOP'
+      : 'FINISH_REASON_UNSPECIFIED'
+
+    return {
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: parts.length > 0 ? parts : [{ text: '' }]
+          },
+          finishReason
+        }
+      ],
+      usageMetadata: {
+        promptTokenCount: openaiResponse.usage?.prompt_tokens || 0,
+        candidatesTokenCount: openaiResponse.usage?.completion_tokens || 0,
+        totalTokenCount: openaiResponse.usage?.total_tokens || 0
+      }
+    }
+  }
+
+  private async handleGeminiStreamResponse(
+    toolName: string,
+    req: Request,
+    res: Response,
+    backend: any,
+    openaiRequest: any
+  ): Promise<void> {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      }
+      if (backend.apiKey) {
+        headers['Authorization'] = `Bearer ${backend.apiKey}`
+      }
+
+      const response = await fetch(`${backend.openaiBaseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(openaiRequest)
+      })
+
+      if (!response.ok) {
+        const errorText = await response.text()
+        console.error(`[Gemini] Backend error ${response.status}: ${errorText.slice(0, 300)}`)
+        if (!res.headersSent) {
+          res.status(response.status).json({ error: { code: response.status, message: errorText.slice(0, 500), status: 'INTERNAL' } })
+        }
+        return
+      }
+
+      if (!response.body) {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Empty response body from backend' })
+        }
+        return
+      }
+
+      // Gemini streaming: use SSE format when ?alt=sse (expected by Gemini CLI)
+      const useSSE = req.query.alt === 'sse'
+      res.setHeader('Content-Type', useSSE ? 'text/event-stream' : 'application/json')
+      res.setHeader('Cache-Control', 'no-cache')
+      res.setHeader('Connection', 'keep-alive')
+      res.setHeader('Transfer-Encoding', 'chunked')
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let totalOutputTokens = 0
+      let totalPromptTokens = 0
+
+      // Streaming buffer for tool_call tag cleaning
+      let textBuffer = ''
+      let inToolCall = false
+
+      // Track streaming tool calls for Gemini functionCall format
+      const streamingToolCalls: Record<number, { name: string; arguments: string }> = {}
+
+      const sendGeminiChunk = (parts: any[]) => {
+        if (parts.length === 0) return
+        const geminiChunk = {
+          candidates: [{ content: { role: 'model', parts } }]
+        }
+        if (useSSE) {
+          res.write(`data: ${JSON.stringify(geminiChunk)}\n\n`)
+        } else {
+          res.write(JSON.stringify(geminiChunk) + '\n')
+        }
+      }
+
+      const flushTextBuffer = () => {
+        if (!textBuffer) return
+        const cleaned = this.cleanToolCallTags(textBuffer)
+        if (cleaned) {
+          sendGeminiChunk([{ text: cleaned }])
+        }
+        textBuffer = ''
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed || trimmed === 'data: [DONE]') continue
+
+          if (trimmed.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(trimmed.slice(6))
+              const delta = data.choices?.[0]?.delta
+
+              // Text content
+              if (delta?.content) {
+                textBuffer += delta.content
+
+                // Detect tool_call tag boundaries for streaming cleanup
+                if (textBuffer.includes('<tool_calls>')) {
+                  inToolCall = true
+                }
+
+                if (inToolCall) {
+                  if (textBuffer.includes('</tool_calls>')) {
+                    textBuffer = textBuffer.replace(/<tool_calls>[\s\S]*?<\/tool_calls>/, '')
+                    inToolCall = false
+                    flushTextBuffer()
+                  }
+                } else {
+                  const safeEnd = textBuffer.length - 20
+                  if (safeEnd > 0) {
+                    const safeText = textBuffer.slice(0, safeEnd)
+                    textBuffer = textBuffer.slice(safeEnd)
+                    const cleaned = this.cleanToolCallTags(safeText)
+                    if (cleaned) {
+                      sendGeminiChunk([{ text: cleaned }])
+                    }
+                  }
+                }
+              }
+
+              // Tool calls → functionCall parts
+              if (delta?.tool_calls) {
+                for (const tc of delta.tool_calls) {
+                  const idx = tc.index ?? 0
+
+                  if (tc.id && tc.function?.name) {
+                    streamingToolCalls[idx] = { name: tc.function.name, arguments: '' }
+                  }
+
+                  if (tc.function?.arguments && streamingToolCalls[idx]) {
+                    streamingToolCalls[idx].arguments += tc.function.arguments
+                  }
+                }
+              }
+
+              if (data.usage?.output_tokens) {
+                totalOutputTokens = data.usage.output_tokens
+              }
+              if (data.usage?.prompt_tokens) {
+                totalPromptTokens = data.usage.prompt_tokens
+              }
+            } catch {
+              // Ignore malformed JSON chunks
+            }
+          }
+        }
+      }
+
+      // Flush remaining text buffer
+      flushTextBuffer()
+
+      // Emit functionCall parts for completed tool calls
+      for (const idx of Object.keys(streamingToolCalls).map(Number)) {
+        const tc = streamingToolCalls[idx]
+        let args = {}
+        try { args = JSON.parse(tc.arguments) } catch {}
+        sendGeminiChunk([{
+          functionCall: {
+            name: tc.name,
+            args
+          }
+        }])
+      }
+
+      // Send final chunk with usage metadata
+      const finalChunk = {
+        usageMetadata: {
+          promptTokenCount: totalPromptTokens,
+          candidatesTokenCount: totalOutputTokens,
+          totalTokenCount: totalPromptTokens + totalOutputTokens
+        }
+      }
+      if (useSSE) {
+        res.write(`data: ${JSON.stringify(finalChunk)}\n\n`)
+      } else {
+        res.write(JSON.stringify(finalChunk) + '\n')
+      }
+      res.end()
+
+      // Record token usage
+      if (totalOutputTokens > 0 || totalPromptTokens > 0) {
+        const projectId = resolveProjectId(toolName)
+        if (projectId) {
+          statsService.recordTokenUsage(projectId, toolName || 'unknown', totalPromptTokens, totalOutputTokens)
+        }
+      }
+    } catch (error) {
+      console.error('Gemini stream error:', error)
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
+    }
+  }
+
+  async start(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server = createServer(this.app)
+
+      // Listen on random port
+      this.server.listen(0, this.config.host, () => {
+        const address = this.server!.address()
+        if (address && typeof address === 'object') {
+          this.config.port = address.port
+          console.log(`Embedded proxy started on http://${this.config.host}:${this.config.port}`)
+          resolve(this.config.port)
+        } else {
+          reject(new Error('Failed to get server address'))
+        }
+      })
+
+      this.server.on('error', (error) => {
+        reject(error)
+      })
+    })
+  }
+
+  stop(): void {
+    if (this.server) {
+      this.server.close()
+      this.server = null
+    }
+  }
+
+  getPort(): number {
+    return this.config.port
+  }
+
+  getUrl(): string {
+    return `http://${this.config.host}:${this.config.port}`
+  }
+}
+
+export const embeddedProxy = new EmbeddedProxy()

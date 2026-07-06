@@ -1,0 +1,17 @@
+{
+  "代码审查员": ["code-review", "security-audit", "error-handling-patterns"],
+  "安全工程师": ["security-audit", "error-handling-patterns", "docker-containerization"],
+  "测试工程师": ["testing-strategy", "code-review", "error-handling-patterns"],
+  "重构专家": ["refactoring-guide", "code-review", "testing-strategy"],
+  "架构师": ["api-design", "documentation-writer", "error-handling-patterns"],
+  "DevOps工程师": ["docker-containerization", "git-workflow", "error-handling-patterns"],
+  "数据库专家": ["database-optimization", "error-handling-patterns", "code-review"],
+  "性能优化专家": ["performance-tuning", "database-optimization", "code-review"],
+  "技术文档工程师": ["documentation-writer", "git-workflow", "api-design"],
+  "前端体验专家": ["accessibility-audit", "performance-tuning", "code-review"],
+  "API设计专家": ["api-design", "error-handling-patterns", "documentation-writer"],
+  "全栈开发专家": ["code-review", "api-design", "testing-strategy"],
+  "AI-LLM应用开发专家": ["api-design", "error-handling-patterns", "docker-containerization"],
+  "调试专家": ["error-handling-patterns", "code-review", "testing-strategy"],
+  "需求分析师": ["documentation-writer", "api-design", "git-workflow"]
+}

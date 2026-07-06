@@ -1,0 +1,15 @@
+{
+  "claude-code": { "enabled": true, "permission": "review" },
+  "codex": { "enabled": true, "permission": "review" },
+  "kimi-cli": { "enabled": true, "permission": "review" },
+  "gemini-cli": { "enabled": true, "permission": "review" },
+  "qwen-code": { "enabled": true, "permission": "review" },
+  "codebuddy": { "enabled": true, "permission": "review" },
+  "hermes": { "enabled": false, "permission": "review" },
+  "opencode": { "enabled": true, "permission": "review" },
+  "aoe-code": { "enabled": true, "permission": "review" },
+  "cline": { "enabled": true, "permission": "review" },
+  "mimo-code": { "enabled": true, "permission": "review" },
+  "ark-cli": { "enabled": false, "permission": "review" },
+  "shell": { "enabled": true, "permission": "auto" }
+}

@@ -1,0 +1,112 @@
+# ========================
+# BaxCode .gitignore
+# ========================
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build outputs
+dist/
+dist-electron/
+release/
+out/
+
+# CLI tools - exclude node_modules only
+cli-tools/*/node_modules/
+cli-tools/*/.pnpm/
+cli-tools/*.exe
+cli-tools/runtime/
+
+# Runtime binaries (only needed for packaging)
+resources/runtime/
+
+# Large icon files (keep only standard sizes)
+icon/baxcode-icon.png
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Environment variables (API keys etc.)
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.test
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Claude Code local settings
+.claude/
+CLUADE.md
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test & Coverage
+coverage/
+*.lcov
+
+# Cache
+.npm
+.eslintcache
+.cache
+.parcel-cache
+
+# Docs
+docs/
+
+# Prettier
+.prettierrc
+.prettierignore
+
+# EditorConfig
+.editorconfig
+
+# npmignore
+.npmignore
+
+# Electron
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.flatpak
+
+# Windows
+*.exe
+*.msi
+*.nsi
+*.nsh
+
+# macOS
+*.dmg
+*.app
+
+# Linux
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.flatpak
+
+# Docker
+.dockerignore
+Dockerfile
+docker-compose.yml

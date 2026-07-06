@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@volcengine/ark-cli": "^1.0.1"
+  }
+}
