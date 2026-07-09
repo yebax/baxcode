@@ -361,6 +361,7 @@ class TerminalService {
               : options.toolType === 'gemini-cli' ? 'gemini'
               : options.toolType === 'qwen-code' ? 'qwen'
               : options.toolType === 'codebuddy' ? 'codebuddy'
+              : options.toolType === 'hermes' ? 'hermes'
               : options.toolType === 'aoe-code' ? 'aoe-code'
               : options.toolType === 'cline' ? 'cline'
               : options.toolType === 'mimo-code' ? 'mimo'

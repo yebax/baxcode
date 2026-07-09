@@ -58,7 +58,7 @@ if (app.isPackaged) {
 function createWindow() {
   const iconPath = app.isPackaged
     ? join(process.resourcesPath, 'icon.ico')
-    : join(__dirname, '../../build/win/icon.ico')
+    : join(__dirname, '../../icon/icon.ico')
 
   mainWindow = new BrowserWindow({
     width: 1200,

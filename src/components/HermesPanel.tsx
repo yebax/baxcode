@@ -191,6 +191,9 @@ const HermesPanel = ({ visible }: { visible: boolean }) => {
 
       if (!success) {
         terminal.writeln('Failed to start Hermes Agent')
+        terminalRef_obj.current = null
+        fitAddonRef.current = null
+        ptyIdRef.current = null
         setHermesStatus('error')
         startingRef.current = false
         return
@@ -212,7 +215,12 @@ const HermesPanel = ({ visible }: { visible: boolean }) => {
       setHermesStatus('running')
     } catch (error) {
       console.error('Failed to start Hermes:', error)
-      terminal.writeln(`Error: ${error}`)
+      try {
+        terminal.writeln(`Error: ${error}`)
+      } catch {}
+      terminalRef_obj.current = null
+      fitAddonRef.current = null
+      ptyIdRef.current = null
       setHermesStatus('error')
     } finally {
       startingRef.current = false
@@ -395,12 +403,12 @@ const HermesPanel = ({ visible }: { visible: boolean }) => {
   // Restart: close the current Hermes terminal and spawn a brand new one.
   const handleRestart = useCallback(() => {
     setShowDropdown(false)
+    startingRef.current = true
     cleanupTerminal()
-    startingRef.current = false
     setHermesStatus('ready')
     setTimeout(() => {
       startHermes(true)
-    }, 50)
+    }, 100)
   }, [cleanupTerminal, startHermes])
 
   // Reset hermes: clear Hermes home directory, close the terminal, then spawn
@@ -411,12 +419,12 @@ const HermesPanel = ({ visible }: { visible: boolean }) => {
       const homeDir = await window.electronAPI.hermes.getHomeDir()
       if (!confirm(`确定要重置 Hermes 吗？这将清空 ${homeDir} 下的会话、记忆、报告等数据，但保留模型配置（config.yaml）。`)) return
       await window.electronAPI.hermes.resetConfig()
+      startingRef.current = true
       cleanupTerminal()
-      startingRef.current = false
       setHermesStatus('ready')
       setTimeout(() => {
         startHermes(true)
-      }, 50)
+      }, 100)
     } catch (err) {
       console.error('Failed to reset hermes:', err)
       setHermesStatus('error')

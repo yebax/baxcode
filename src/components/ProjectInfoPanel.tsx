@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef, useCallback } from 'react'
 import { useAppStore } from '../store'
 import { useI18n } from '../locales'
+import { showInputDialog } from './InputDialog'
 
 function getProjectColor(name: string): string {
   let hash = 0
@@ -50,11 +51,13 @@ const ProjectInfoPanel = ({ projectId }: { projectId: string }) => {
     projects, roles, skills, teams, workflows,
     wikiKnowledgeBases, wikiProjectLinks,
     activeRoleIds, roleSkills,
-    projectStats, setProjectStats, updateProjectStats
+    projectStats, setProjectStats, updateProjectStats, updateProject
   } = useAppStore()
   const { t } = useI18n()
   const [lastModified, setLastModified] = useState<number>(0)
   const [projectSize, setProjectSize] = useState<number>(0)
+  const [showMoreMenu, setShowMoreMenu] = useState(false)
+  const moreMenuRef = useRef<HTMLDivElement>(null)
 
   const project = projects.find((p) => p.id === projectId)
   const stats = projectStats[projectId]
@@ -94,6 +97,36 @@ const ProjectInfoPanel = ({ projectId }: { projectId: string }) => {
     }, 5000)
     return () => clearInterval(timer)
   }, [stats?.sessionStartTime, projectId])
+
+  // Close more menu when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setShowMoreMenu(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [])
+
+  const handleRenameProject = useCallback(() => {
+    setShowMoreMenu(false)
+    if (project) {
+      showInputDialog({
+        title: t('projectInfo.renameProject'),
+        message: t('projectInfo.enterNewName'),
+        defaultValue: project.name,
+        placeholder: t('projectInfo.projectNamePlaceholder'),
+        onConfirm: async (newName) => {
+          try {
+            await updateProject(projectId, { name: newName })
+          } catch (error) {
+            console.error('Failed to rename project:', error)
+          }
+        }
+      })
+    }
+  }, [project, projectId, updateProject, t])
 
   if (!project) return null
 
@@ -136,8 +169,30 @@ const ProjectInfoPanel = ({ projectId }: { projectId: string }) => {
         >
           {project.name.charAt(0).toUpperCase()}
         </div>
-        <div>
-          <div className="project-info-name">{project.name}</div>
+        <div className="project-info-header-content">
+          <div className="project-info-name-row">
+            <div className="project-info-name">{project.name}</div>
+            <div className="project-info-more-wrapper" ref={moreMenuRef}>
+              <button
+                className="project-info-more-btn"
+                onClick={() => setShowMoreMenu(!showMoreMenu)}
+                title={t('common.more')}
+              >
+                ⋯
+              </button>
+              {showMoreMenu && (
+                <div className="project-info-more-menu">
+                  <button
+                    className="project-info-more-menu-item"
+                    onClick={handleRenameProject}
+                  >
+                    <span className="menu-icon">✏️</span>
+                    {t('projectInfo.renameProject')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
           <div className="project-info-path">{project.codeDir}</div>
         </div>
       </div>

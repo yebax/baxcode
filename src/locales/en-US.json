@@ -17,7 +17,8 @@
     "confirm": "Confirm",
     "view": "View",
     "yes": "Yes",
-    "no": "No"
+    "no": "No",
+    "more": "More"
   },
   "app": {
     "title": "BaxCode",
@@ -384,6 +385,7 @@
     "create": "Create Project",
     "open": "Open Project",
     "edit": "Edit Project",
+    "rename": "Rename Project",
     "delete": "Delete Project",
     "name": "Project Name",
     "codeDir": "Code Directory",
@@ -446,6 +448,9 @@
     "totalTokens": "Total Tokens",
     "requestCount": "Requests",
     "total": "Total",
-    "noStats": "No usage data yet"
+    "noStats": "No usage data yet",
+    "renameProject": "Rename Project",
+    "enterNewName": "Please enter a new project name",
+    "projectNamePlaceholder": "Enter project name"
   }
 }

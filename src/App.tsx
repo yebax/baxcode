@@ -4,6 +4,7 @@ import TerminalPanel from './components/TerminalPanel'
 import ConfigPanel from './components/ConfigPanel'
 import HermesPanel from './components/HermesPanel'
 import AlertModal from './components/AlertModal'
+import InputDialog from './components/InputDialog'
 import { useAppStore } from './store'
 import { useTheme } from './theme'
 import { useI18n } from './locales'
@@ -171,6 +172,7 @@ function App() {
       )}
 
       <AlertModal />
+      <InputDialog />
     </div>
   )
 }

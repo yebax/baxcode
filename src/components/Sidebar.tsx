@@ -5,6 +5,7 @@ import { useI18n } from '../locales'
 import LanguageSwitch from './LanguageSwitch'
 import ThemeSwitch from './ThemeSwitch'
 import { showAlert } from './AlertModal'
+import { showInputDialog } from './InputDialog'
 import SkillModal from './SkillModal'
 import TeamCreateModal from './TeamCreateModal'
 import WorkflowPanel from './WorkflowPanel'
@@ -291,6 +292,22 @@ const Sidebar = () => {
       setActiveProject(null)
       setActivePanel('hermes')
     }
+  }
+
+  const handleRenameProject = (project: Project) => {
+    showInputDialog({
+      title: t('project.rename'),
+      message: t('projectInfo.enterNewName'),
+      defaultValue: project.name,
+      placeholder: t('projectInfo.projectNamePlaceholder'),
+      onConfirm: async (newName) => {
+        try {
+          await updateProject(project.id, { name: newName })
+        } catch (error) {
+          console.error('Failed to rename project:', error)
+        }
+      }
+    })
   }
 
   const handleDeleteProject = async (projectId: string) => {
@@ -668,6 +685,17 @@ const Sidebar = () => {
                         </div>
                       </div>
                       <div className="dropdown-divider" />
+                      <button
+                        className="dropdown-item"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setOpenMenuProjectId(null)
+                          handleRenameProject(project)
+                        }}
+                      >
+                        <span className="dropdown-item-icon">✏️</span>
+                        {t('project.rename')}
+                      </button>
                       <button
                         className="dropdown-item"
                         onClick={(e) => {

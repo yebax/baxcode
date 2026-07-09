@@ -17,7 +17,8 @@
     "confirm": "确认",
     "view": "查看",
     "yes": "是",
-    "no": "否"
+    "no": "否",
+    "more": "更多"
   },
   "app": {
     "title": "BaxCode",
@@ -384,6 +385,7 @@
     "create": "创建项目",
     "open": "打开项目",
     "edit": "编辑项目",
+    "rename": "重命名项目",
     "delete": "删除项目",
     "name": "项目名称",
     "codeDir": "代码目录",
@@ -446,6 +448,9 @@
     "totalTokens": "总 Token",
     "requestCount": "请求次数",
     "total": "合计",
-    "noStats": "暂无使用数据"
+    "noStats": "暂无使用数据",
+    "renameProject": "重命名项目",
+    "enterNewName": "请输入新的项目名称",
+    "projectNamePlaceholder": "输入项目名称"
   }
 }

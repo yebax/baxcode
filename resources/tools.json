@@ -5,11 +5,11 @@
   "gemini-cli": { "enabled": true, "permission": "review" },
   "qwen-code": { "enabled": true, "permission": "review" },
   "codebuddy": { "enabled": true, "permission": "review" },
-  "hermes": { "enabled": false, "permission": "review" },
+  "hermes": { "enabled": true, "permission": "review" },
   "opencode": { "enabled": true, "permission": "review" },
   "aoe-code": { "enabled": true, "permission": "review" },
   "cline": { "enabled": true, "permission": "review" },
   "mimo-code": { "enabled": true, "permission": "review" },
-  "ark-cli": { "enabled": false, "permission": "review" },
+  "ark-cli": { "enabled": true, "permission": "review" },
   "shell": { "enabled": true, "permission": "auto" }
 }
